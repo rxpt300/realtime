@@ -1,13 +1,52 @@
 defmodule Extensions.PostgresCdcRls.ReplicationPoller do
   @moduledoc """
-  Polls the write ahead log, applies row level sucurity policies for each subscriber
-  and broadcast records to the `MessageDispatcher`.
+  Polls the write-ahead log via a temporary logical replication slot, applies row
+  level security policies for each subscriber, and broadcasts records to the
+  `MessageDispatcher`.
+
+  ## Lifecycle
+
+  On start the poller connects to the tenant's database, calls
+  `Replications.prepare_replication/2` to create the temporary slot, and fetches
+  the publication's tables via `Subscriptions.fetch_publication_tables/2`. If the
+  publication has tables, it kicks off the poll loop; if not, it stays idle and
+  waits for tables to appear.
+
+  ## Poll loop
+
+  Each `:poll` calls `Replications.list_changes/5`, which drains the slot and
+  fans changes out to subscriber nodes. Reschedule cadence depends on activity:
+
+    * rows processed → poll again immediately,
+    * raw slot changes present but nothing for subscribers → poll after
+      `poll_interval_ms` (+ jitter),
+    * fully idle → back off to `poll_interval_ms * @idle_multiplier`.
+
+  When the publication is empty, `:poll` is a no-op — there are no tables to
+  decode, so the slot is not advanced.
+
+  ## Reacting to publication changes
+
+  Every `@check_oids_interval` ms the poller re-fetches the publication's oids:
+
+    * tables appear (empty → non-empty): re-run `prepare_replication/1` to
+      recreate the slot if it was dropped, then resume polling.
+    * tables vanish (non-empty → empty): cancel pending polls and drop the
+      replication slot via `Replications.drop_replication_slot/2`. If the drop
+      fails for any reason other than `:slot_not_found`, the poller stops with
+      `{:shutdown, :drop_replication_slot_failed}`; because the slot is
+      temporary, Postgres releases it automatically when the DB connection
+      ends.
+
+  This mirrors `SubscriptionManager`'s own `:check_oids` loop, which manages
+  subscriptions when the publication's tables change.
   """
 
   use GenServer
   use Realtime.Logs
 
   @idle_multiplier 5
+  @check_oids_interval 60_000
 
   # Column order returned by realtime.list_changes/4 (see Replications.list_changes/5
   # and the SQL function in
@@ -22,6 +61,7 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
 
   alias Extensions.PostgresCdcRls.MessageDispatcher
   alias Extensions.PostgresCdcRls.Replications
+  alias Extensions.PostgresCdcRls.Subscriptions
 
   alias Realtime.Adapters.Changes.DeletedRecord
   alias Realtime.Adapters.Changes.NewRecord
@@ -58,7 +98,9 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
       slot_name: extension["slot_name"] <> slot_name_suffix(),
       tenant_id: tenant_id,
       rate_counter_args: rate_counter_args,
-      subscribers_nodes_table: args["subscribers_nodes_table"]
+      subscribers_nodes_table: args["subscribers_nodes_table"],
+      oids: %{},
+      check_oid_ref: nil
     }
 
     {:ok, _} = Registry.register(__MODULE__.Registry, tenant_id, %{})
@@ -82,6 +124,11 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
   end
 
   @impl true
+  def handle_info(:poll, %{oids: oids, poll_ref: poll_ref} = state) when map_size(oids) == 0 do
+    cancel_timer(poll_ref)
+    {:noreply, %{state | poll_ref: nil}}
+  end
+
   def handle_info(
         :poll,
         %{
@@ -169,6 +216,35 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
     {:noreply, prepare_replication(state)}
   end
 
+  def handle_info(:check_oids, %{conn: conn, publication: publication, oids: old_oids} = state) do
+    new_oids = Subscriptions.fetch_publication_tables(conn, publication)
+
+    case {map_size(old_oids), map_size(new_oids)} do
+      {0, n} when n > 0 ->
+        # prepare_replication/1 cancels check_oid_ref and reschedules it on success.
+        {:noreply, prepare_replication(%{state | oids: new_oids})}
+
+      {n, 0} when n > 0 ->
+        cancel_timer(state.poll_ref)
+
+        case Replications.drop_replication_slot(conn, state.slot_name) do
+          {:error, reason} when reason != :slot_not_found ->
+            # The slot is a temporary logical replication slot tied to this connection,
+            # so stopping the process releases it without leaking WAL.
+            log_error("DropReplicationSlotFailed", reason)
+            {:stop, {:shutdown, :drop_replication_slot_failed}, state}
+
+          _ ->
+            cancel_timer(state.check_oid_ref)
+            {:noreply, %{state | oids: new_oids, poll_ref: nil, check_oid_ref: schedule_check_oids()}}
+        end
+
+      _ ->
+        cancel_timer(state.check_oid_ref)
+        {:noreply, %{state | oids: new_oids, check_oid_ref: schedule_check_oids()}}
+    end
+  end
+
   def slot_name_suffix do
     case Application.get_env(:realtime, :slot_name_suffix) do
       nil -> ""
@@ -180,11 +256,23 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
 
   defp convert_errors(_), do: nil
 
-  defp prepare_replication(%{backoff: backoff, conn: conn, slot_name: slot_name, retry_count: retry_count} = state) do
+  defp prepare_replication(
+         %{
+           backoff: backoff,
+           conn: conn,
+           slot_name: slot_name,
+           publication: publication,
+           retry_count: retry_count,
+           check_oid_ref: check_oid_ref
+         } = state
+       ) do
     case Replications.prepare_replication(conn, slot_name) do
       {:ok, _} ->
-        send(self(), :poll)
-        state
+        oids = Subscriptions.fetch_publication_tables(conn, publication)
+        if map_size(oids) > 0, do: send(self(), :poll)
+
+        cancel_timer(check_oid_ref)
+        %{state | oids: oids, check_oid_ref: schedule_check_oids()}
 
       {:error, error} ->
         log_error("PoolingReplicationPreparationError", error)
@@ -194,6 +282,8 @@ defmodule Extensions.PostgresCdcRls.ReplicationPoller do
         %{state | backoff: backoff, retry_ref: retry_ref, retry_count: retry_count + 1}
     end
   end
+
+  defp schedule_check_oids, do: Process.send_after(self(), :check_oids, @check_oids_interval)
 
   defp record_list_changes_telemetry(time, tenant_id) do
     Realtime.Telemetry.execute(
