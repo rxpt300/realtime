@@ -161,7 +161,7 @@ Verify JWT claims by setting JWT_CLAIM_VALIDATORS:
 
 > JWT expiration is checked automatically. `exp` and `role` (database role) keys are mandatory.
 
-**Authorizing Client Connection**: You can pass in the JWT by following the instructions under the Realtime client lib. For example, refer to the **Usage** section in the [@supabase/realtime-js](https://github.com/supabase/realtime-js) client library.
+**Authorizing Client Connection**: You can pass in the JWT by following the instructions under the Realtime client lib. For example, refer to the **Usage** section in the [@supabase/realtime-js](https://github.com/supabase/supabase-js/tree/master/packages/core/realtime-js) client library.
 
 ### Telemetry events
 
