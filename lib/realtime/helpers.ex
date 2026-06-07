@@ -7,7 +7,11 @@ defmodule Realtime.Helpers do
   def cancel_timer(ref), do: Process.cancel_timer(ref)
 
   @doc """
-  Takes the first N items from the queue and returns the list of items and the new queue.
+  Takes the first N items from the queue and returns the list of items (in
+  reverse order of removal) and the new queue.
+
+  If `count` is `0` (or the queue is empty) it returns `{[], q}` without
+  iterating.
 
   ## Examples
 
@@ -17,10 +21,19 @@ defmodule Realtime.Helpers do
       iex> q = :queue.in(3, q)
       iex> Realtime.Helpers.queue_take(q, 2)
       {[2, 1], {[], [3]}}
+
+      iex> Realtime.Helpers.queue_take(:queue.new(), 5)
+      {[], {[], []}}
+
+      iex> q = :queue.from_list([1, 2, 3])
+      iex> Realtime.Helpers.queue_take(q, 0)
+      {[], {[3, 2], [1]}}
   """
 
   @spec queue_take(:queue.queue(), non_neg_integer()) :: {list(), :queue.queue()}
-  def queue_take(q, count) do
+  def queue_take(q, 0), do: {[], q}
+
+  def queue_take(q, count) when is_integer(count) and count > 0 do
     Enum.reduce_while(1..count, {[], q}, fn _, {items, queue} ->
       case :queue.out(queue) do
         {{:value, item}, new_q} ->
